@@ -534,25 +534,31 @@ function editPlan(plan){
    Grenze: Bei vollständig gesperrtem iPhone oder aktivem Stummschalter
    kann eine Web-App weiterhin keinen Ton garantieren; Wake Lock hält den
    Bildschirm während des Timers an. */
-const APP_VERSION = 6;
+const APP_VERSION = 7;
 let audioCtx=null, wakeLock=null, timerInt=null, timerState=null;
 let alarmAudio=null, alarmUrl=null, alarmSilenceSec=0, alarmState="none";
+let alarmWatchdog=null, alarmFailToastShown=false;
 let mediaSessionHandlersSet=false;
 /* alarmState: none | playing | beeping | ended | failed | deferred */
 
 /* iOS (Safari 16.4+): Audio-Session auf „playback“ stellen, sonst gilt
    die Wiedergabe als „ambient“ und wird im Hintergrund gestoppt.
-   Muss in einer Nutzer-Geste aufgerufen werden (Timerstart). */
+   WICHTIG (Regression v6): NICHT vor dem Abspielen und nicht in
+   ensureAudio() setzen – das Umstellen der Session vor play() kann auf
+   iOS die laufende/gerade startende Wiedergabe und den WebAudio-Pieps
+   unterbrechen (Ton kam dann nicht einmal im Vordergrund). Deshalb erst
+   nach erfolgreichem play() der Alarmdatei setzen (siehe startAlarmAudio). */
 function setPlaybackSession(){
   try{
     if(navigator.audioSession) navigator.audioSession.type = "playback";
   }catch(e){}
 }
 function ensureAudio(){
-  setPlaybackSession();
   try{
     audioCtx = audioCtx || new (window.AudioContext||window.webkitAudioContext)();
-    if(audioCtx.state==="suspended" || audioCtx.state==="interrupted") audioCtx.resume();
+    if(audioCtx.state==="suspended" || audioCtx.state==="interrupted"){
+      const r=audioCtx.resume(); if(r && r.catch) r.catch(()=>{});
+    }
   }catch(e){}
   return audioCtx;
 }
@@ -628,7 +634,6 @@ function setMediaSession(title, playing){
       // steuern den Timer mit (über den Pause-/Weiter-Button im Sheet),
       // damit Ton und Timer synchron bleiben.
       navigator.mediaSession.setActionHandler("play", ()=>{
-        setPlaybackSession();
         if(timerState && timerState.paused){
           const b=document.querySelector('[data-t="pause"]');
           if(b) b.click();
@@ -665,12 +670,32 @@ function getAlarmAudio(){
   return alarmAudio;
 }
 function clearAlarmAudio(revoke=true){
+  clearTimeout(alarmWatchdog); alarmWatchdog=null;
   if(alarmAudio){
     alarmAudio.onended=null; alarmAudio.ontimeupdate=null;
     try{ alarmAudio.pause(); alarmAudio.removeAttribute("src"); alarmAudio.load(); }catch(e){}
   }
   if(revoke && alarmUrl){ try{ URL.revokeObjectURL(alarmUrl); }catch(e){} }
   alarmUrl=null; alarmState="none"; alarmSilenceSec=0;
+}
+/* Alarm als fehlgeschlagen markieren; Toast höchstens einmal pro Timer,
+   damit Ablauf-Fallback und Nachmeldung greifen statt Stille. */
+function failAlarm(showToast=true){
+  if(alarmState==="failed") return;
+  alarmState="failed";
+  clearTimeout(alarmWatchdog); alarmWatchdog=null;
+  if(showToast && !alarmFailToastShown){
+    alarmFailToastShown=true;
+    toast("Signalton konnte nicht gestartet werden – Stummschalter/Lautstärke prüfen");
+  }
+}
+/* Piepst die Alarmdatei nachweislich gerade? Nur dann darf der
+   Vordergrund-Fallback ausbleiben (kein Doppelton). Im Zweifel: Ton. */
+function alarmBeepsAudible(){
+  if(!alarmAudio || alarmAudio.paused || alarmAudio.ended) return false;
+  if(alarmState!=="beeping" && alarmState!=="playing") return false;
+  const t=alarmAudio.currentTime;
+  return t >= alarmSilenceSec-0.35;
 }
 /* Alarmdatei für die Restzeit des laufenden Timers erzeugen und abspielen.
    Wird beim Start, bei Weiter, bei Ton-an und bei Korrekturen aufgerufen,
@@ -681,7 +706,6 @@ function startAlarmAudio(){
   if(remain < -0.5){ alarmState="failed"; return; }
   clearAlarmAudio();
   try{
-    setPlaybackSession();
     const bytes=makeAlarmWavBytes(Math.max(0,remain), timerState.beepTimes||5, !!timerState.beepLong);
     alarmUrl=URL.createObjectURL(new Blob([bytes],{type:"audio/wav"}));
     alarmSilenceSec=Math.max(0,remain);
@@ -691,17 +715,25 @@ function startAlarmAudio(){
     alarmAudio.ontimeupdate=onAlarmTimeUpdate;
     alarmAudio.onended=onAlarmEnded;
     alarmState="playing";
+    const myUrl=alarmUrl;
     const p=alarmAudio.play();
-    if(p && p.catch) p.catch(()=>{
-      if(alarmState==="playing"){
-        alarmState="failed";
-        toast("Signalton konnte nicht gestartet werden – Stummschalter/Lautstärke prüfen");
-      }
-    });
+    if(p && p.then) p.then(()=>{
+      // Erst jetzt, wo die Wiedergabe läuft, auf Playback-Session stellen.
+      if(alarmUrl===myUrl && alarmState==="playing") setPlaybackSession();
+    }).catch(()=>{ if(alarmUrl===myUrl && alarmState==="playing") failAlarm(); });
+    else if(p && p.catch) p.catch(()=>{ if(alarmUrl===myUrl && alarmState==="playing") failAlarm(); });
+    // Watchdog: Spielt die Datei nach 1 s immer noch nicht (pausiert oder
+    // currentTime hängt bei 0), als failed markieren – dann piepst der
+    // Ablauf im Vordergrund per WebAudio und die Nachmeldung greift.
+    alarmWatchdog=setTimeout(()=>{
+      alarmWatchdog=null;
+      if(alarmUrl!==myUrl || alarmState!=="playing") return;
+      if(!timerState || timerState.paused) return;
+      if(!alarmAudio || alarmAudio.paused || alarmAudio.currentTime < 0.2) failAlarm();
+    }, 1000);
     setMediaSession(timerState.label, true);
   }catch(e){
-    alarmState="failed";
-    toast("Signalton konnte nicht gestartet werden – Stummschalter/Lautstärke prüfen");
+    failAlarm();
   }
 }
 function onAlarmTimeUpdate(){
@@ -742,15 +774,19 @@ function releaseWake(){ try{ wakeLock && wakeLock.release(); }catch(e){} wakeLoc
 function expireTimer(catchUp=false){
   if(!timerState || timerState.paused) return;
   const st=timerState;
-  const alarmPlayed = alarmState==="beeping" || alarmState==="ended";
-  if(catchUp && !alarmPlayed && state.settings.soundOn){
-    ensureAudio();
+  // Ton statt Stille: Immer per WebAudio piepsen (Vordergrund wie
+  // Nachmeldung), außer die Alarmdatei piepst nachweislich gerade oder
+  // ist bereits bis ans Pieps-Ende durchgelaufen (kein Doppelton).
+  const alarmDone = alarmState==="ended" && alarmAudio &&
+    alarmAudio.currentTime >= alarmSilenceSec-0.05;
+  const audible = alarmBeepsAudible();
+  if(state.settings.soundOn && !audible && !alarmDone){
     beep(st.beepTimes||5, !!st.beepLong);
   } else if(navigator.vibrate){
     navigator.vibrate([200,100,200,100,400]);
   }
   if(st.kind==="interval" && st.interval){ advanceInterval(st); return; }
-  stopTimer({keepAlarm: alarmState==="beeping" || (alarmState==="playing" && alarmAudio && !alarmAudio.paused)});
+  stopTimer({keepAlarm: audible});
   toast("Pause vorbei 💪");
 }
 function checkTimerOnReturn(){
@@ -764,7 +800,7 @@ function checkTimerOnReturn(){
     if(!alarmAudio || alarmState==="none" || alarmState==="failed" || alarmState==="ended"){
       startAlarmAudio();
     } else if(alarmAudio.paused){
-      const p=alarmAudio.play(); if(p && p.catch) p.catch(()=>{ alarmState="failed"; });
+      const p=alarmAudio.play(); if(p && p.catch) p.catch(()=>failAlarm());
       if(Math.abs(alarmAudio.currentTime-expected)>1.5){
         try{ alarmAudio.currentTime=Math.max(0,expected); }catch(e){}
       }
@@ -850,6 +886,7 @@ function drawTimerSheet(){
   });
 }
 function startRestTimer(seconds,label){
+  alarmFailToastShown=false;
   stopTimer();
   ensureAudio(); // Audio in der Nutzer-Geste entsperren
   timerState={ total:seconds, endsAt:Date.now()+seconds*1000, paused:false,
@@ -915,7 +952,7 @@ function advanceInterval(st){
     if(iv.phase==="Belastung" && iv.rest>0) iv.phase="Pause";
     else if(iv.round<iv.rounds){ iv.round++; iv.phase="Belastung"; }
     else {
-      stopTimer({keepAlarm: alarmState==="beeping" || (alarmState==="playing" && alarmAudio && !alarmAudio.paused)});
+      stopTimer({keepAlarm: alarmBeepsAudible()});
       toast("Intervall fertig 🎉");
       return;
     }
@@ -927,6 +964,7 @@ function advanceInterval(st){
   }
 }
 function startInterval(work,rest,rounds,name){
+  alarmFailToastShown=false;
   stopTimer();
   ensureAudio();
   const iv={work, rest, rounds, name, round:1, phase:"Belastung"};
