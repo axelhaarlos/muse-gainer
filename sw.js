@@ -1,6 +1,7 @@
-const CACHE = "muse-gainer-v1";
+const CACHE = "muse-gainer-v2";
 const ASSETS = [
-  ".", "index.html", "styles.css", "app.js", "catalog.js", "manifest.json", "icon.svg",
+  ".", "index.html?v=2", "styles.css?v=2", "app.js?v=2", "catalog.js?v=2",
+  "manifest.json?v=2", "icon.svg?v=2",
   ];
 self.addEventListener("install", (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(ASSETS)).then(() => self.skipWaiting()));

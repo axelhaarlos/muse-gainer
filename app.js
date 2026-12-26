@@ -515,34 +515,159 @@ function editPlan(plan){
     if(confirm("Plan „"+plan.name+"“ wirklich löschen?")){
       state.plans=state.plans.filter(p=>p.id!==plan.id); save(); tab="training"; render(); }};
 }
-/* ---------- Timer, Ton, Wake Lock ---------- */
+/* ---------- Timer, Ton, Wake Lock ----------
+   Signalton-Strategie (iOS-Web-App):
+   1. Die Piepse werden beim Timerstart im WebAudio-Zeitplan zum Zielzeitpunkt
+      eingeplant, statt erst beim Ablauf erzeugt zu werden – iOS hält setInterval
+      im Hintergrund an, eingeplante Oscillatoren laufen dagegen weiter.
+   2. Während ein Timer läuft, hält ein stummes Audio-Element im Loop die
+      Audio-Session aktiv, damit iOS die App beim App-Wechsel nicht sofort
+      einfriert. Kein hörbares Dauergeräusch.
+   3. Beim Zurückkommen (visibilitychange/pageshow/focus) wird sofort geprüft,
+      ob der Timer in der Abwesenheit abgelaufen ist – dann Signalton +
+      Vibration + Toast als Nachmeldung.
+   Grenze: Bei vollständig gesperrtem iPhone kann eine Web-App weiterhin
+   keinen Ton garantieren; Wake Lock hält den Bildschirm während des Timers an. */
 let audioCtx=null, wakeLock=null, timerInt=null, timerState=null;
-function beep(times=5, long=false){
-  if(!state.settings.soundOn) return;
+let scheduledBeeps=[], keepAliveAudio=null, keepAliveStopH=null;
+
+function ensureAudio(){
   try{
     audioCtx = audioCtx || new (window.AudioContext||window.webkitAudioContext)();
-    if(audioCtx.state==="suspended") audioCtx.resume();
-    let t = audioCtx.currentTime + 0.02;
-    for(let i=0;i<times;i++){
-      const o=audioCtx.createOscillator(), g=audioCtx.createGain();
-      o.type="square"; o.frequency.value = i%2?1175:880;
-      const dur = (long && i===times-1) ? 0.7 : 0.28;
-      g.gain.setValueAtTime(0.45,t);
-      g.gain.exponentialRampToValueAtTime(0.001,t+dur);
-      o.connect(g).connect(audioCtx.destination);
-      o.start(t); o.stop(t+dur+0.02);
-      t += dur + 0.14;
+    if(audioCtx.state==="suspended" || audioCtx.state==="interrupted") audioCtx.resume();
+  }catch(e){}
+  return audioCtx;
+}
+/* Pieps-Folge ab ctx-Zeitpunkt startAt einplanen; gibt Knoten + Dauer zurück. */
+function planBeeps(times, long, startAt){
+  const nodes=[]; let t=startAt;
+  for(let i=0;i<times;i++){
+    const o=audioCtx.createOscillator(), g=audioCtx.createGain();
+    o.type="square"; o.frequency.value = i%2?1175:880;
+    const dur = (long && i===times-1) ? 0.7 : 0.28;
+    g.gain.setValueAtTime(0.45,t);
+    g.gain.exponentialRampToValueAtTime(0.001,t+dur);
+    o.connect(g).connect(audioCtx.destination);
+    o.start(t); o.stop(t+dur+0.02);
+    nodes.push({osc:o, gain:g, start:t, end:t+dur});
+    t += dur + 0.14;
+  }
+  return {nodes, duration: t-startAt};
+}
+function beep(times=5, long=false){
+  if(state.settings.soundOn && ensureAudio()){
+    try{ planBeeps(times, long, audioCtx.currentTime + 0.02); }catch(e){}
+  }
+  if(navigator.vibrate) navigator.vibrate([200,100,200,100,400]);
+}
+/* Nur noch nicht gestartete eingeplante Piepse abbrechen (laufende ausklingen lassen). */
+function cancelScheduledBeeps(){
+  if(!audioCtx){ scheduledBeeps=[]; return; }
+  const now=audioCtx.currentTime;
+  scheduledBeeps.forEach(n=>{
+    if(n.start > now + 0.05){
+      try{ n.gain.gain.cancelScheduledValues(now);
+           n.gain.gain.setValueAtTime(0.0001, now); }catch(e){}
+      try{ n.osc.stop(now + 0.02); }catch(e){}
+    }
+  });
+  scheduledBeeps=[];
+}
+/* Signalton zum Timerende im Voraus einplanen (bei jeder Änderung neu). */
+function scheduleTimerBeep(){
+  cancelScheduledBeeps();
+  if(!timerState || timerState.paused || !state.settings.soundOn) return;
+  if(!ensureAudio()) return;
+  const delay=(timerState.endsAt - Date.now())/1000;
+  if(delay < -1) return; // längst vorbei: Nachmeldung übernimmt expireTimer()
+  try{
+    const startAt=audioCtx.currentTime + Math.max(0.02, delay);
+    scheduledBeeps=planBeeps(timerState.beepTimes||5, !!timerState.beepLong, startAt).nodes;
+  }catch(e){}
+}
+/* Stummes Loop-Audio hält die iOS-Audio-Session während des Timers aktiv. */
+function silentWavUri(){
+  // 0,5 s Stille, 8 kHz, 8 Bit mono – als WAV-Data-URI erzeugt.
+  const rate=8000, n=rate/2, bytes=new Uint8Array(44+n);
+  const dv=new DataView(bytes.buffer);
+  const wstr=(off,s)=>{ for(let i=0;i<s.length;i++) bytes[off+i]=s.charCodeAt(i); };
+  wstr(0,"RIFF"); dv.setUint32(4,36+n,true); wstr(8,"WAVEfmt ");
+  dv.setUint32(16,16,true); dv.setUint16(20,1,true); dv.setUint16(22,1,true);
+  dv.setUint32(24,rate,true); dv.setUint32(28,rate,true);
+  dv.setUint16(32,1,true); dv.setUint16(34,8,true);
+  wstr(36,"data"); dv.setUint32(40,n,true);
+  bytes.fill(128,44); // 8-Bit-Stille = 128
+  let bin=""; bytes.forEach(b=> bin+=String.fromCharCode(b));
+  return "data:audio/wav;base64," + btoa(bin);
+}
+function startKeepAlive(){
+  clearTimeout(keepAliveStopH); keepAliveStopH=null;
+  try{
+    if(!keepAliveAudio){
+      keepAliveAudio=new Audio(silentWavUri());
+      keepAliveAudio.loop=true;
+      keepAliveAudio.setAttribute("playsinline","");
+      keepAliveAudio.volume=0.01; // praktisch stumm, Session bleibt aktiv
+    }
+    const p=keepAliveAudio.play(); if(p && p.catch) p.catch(()=>{});
+    if("mediaSession" in navigator){
+      try{
+        navigator.mediaSession.metadata=new MediaMetadata({title:"Muse Gainer Timer"});
+        navigator.mediaSession.playbackState="playing";
+      }catch(e){}
     }
   }catch(e){}
-  if(navigator.vibrate) navigator.vibrate([200,100,200,100,400]);
+}
+function stopKeepAlive(delayMs=0){
+  clearTimeout(keepAliveStopH);
+  const stop=()=>{
+    keepAliveStopH=null;
+    try{ keepAliveAudio && keepAliveAudio.pause(); }catch(e){}
+    if("mediaSession" in navigator){ try{ navigator.mediaSession.playbackState="none"; }catch(e){} }
+  };
+  if(delayMs>0) keepAliveStopH=setTimeout(stop, delayMs); else stop();
 }
 async function requestWake(){
   try{ if("wakeLock" in navigator) wakeLock = await navigator.wakeLock.request("screen"); }catch(e){}
 }
 function releaseWake(){ try{ wakeLock && wakeLock.release(); }catch(e){} wakeLock=null; }
-document.addEventListener("visibilitychange",()=>{
-  if(document.visibilityState==="visible" && timerState && !timerState.paused) requestWake();
-});
+/* Timer abgelaufen (normal per Tick oder als Nachmeldung nach Rückkehr). */
+function expireTimer(catchUp=false){
+  if(!timerState || timerState.paused) return;
+  const st=timerState;
+  if(catchUp){
+    // Geplanter Ton war im Hintergrund evtl. nicht hörbar: jetzt nachholen.
+    cancelScheduledBeeps();
+    ensureAudio();
+    beep(st.beepTimes||5, !!st.beepLong);
+  } else if(navigator.vibrate){
+    navigator.vibrate([200,100,200,100,400]); // Ton läuft bereits eingeplant
+  }
+  if(st.kind==="interval" && st.interval){ advanceInterval(st); return; }
+  stopTimer({keepAliveDelay: 3000}); // Session noch bis zum Tonende halten
+  toast("Pause vorbei 💪");
+}
+function checkTimerOnReturn(){
+  if(document.visibilityState && document.visibilityState!=="visible") return;
+  if(!timerState || timerState.paused) return;
+  requestWake();
+  ensureAudio(); startKeepAlive();
+  if(Date.now() >= timerState.endsAt) expireTimer(true);
+  else { scheduleTimerBeep(); if(!$("#timerSheet").hidden) drawTimerSheet(); }
+}
+document.addEventListener("visibilitychange", checkTimerOnReturn);
+window.addEventListener("pageshow", checkTimerOnReturn);
+window.addEventListener("focus", checkTimerOnReturn);
+function timerTick(){
+  if(!timerState) return;
+  if(!timerState.paused && Date.now()>=timerState.endsAt){ expireTimer(false); return; }
+  if(!$("#timerSheet").hidden) drawTimerSheet();
+}
+function armTimer(){
+  clearInterval(timerInt);
+  timerInt=setInterval(timerTick, 250);
+  requestWake(); startKeepAlive(); scheduleTimerBeep(); drawTimerSheet();
+}
 function drawTimerSheet(){
   const sheet=$("#timerSheet");
   if(!timerState){ sheet.hidden=true; sheet.innerHTML=""; return; }
@@ -567,32 +692,35 @@ function drawTimerSheet(){
       const d=+a;
       if(timerState.paused) timerState.remain=Math.max(0,timerState.remain+d);
       else timerState.endsAt+=d*1000;
-      timerState.total=Math.max(1,timerState.total+d); drawTimerSheet();
+      timerState.total=Math.max(1,timerState.total+d);
+      scheduleTimerBeep(); drawTimerSheet();
+      if(!timerState.paused && Date.now()>=timerState.endsAt) expireTimer(false);
     } else if(a==="pause"){
-      if(timerState.paused){ timerState.endsAt=Date.now()+timerState.remain*1000; timerState.paused=false; requestWake(); }
-      else { timerState.remain=Math.max(0,Math.ceil((timerState.endsAt-Date.now())/1000)); timerState.paused=true; releaseWake(); }
+      if(timerState.paused){
+        timerState.endsAt=Date.now()+timerState.remain*1000; timerState.paused=false;
+        requestWake(); startKeepAlive(); scheduleTimerBeep();
+      } else {
+        timerState.remain=Math.max(0,Math.ceil((timerState.endsAt-Date.now())/1000));
+        timerState.paused=true;
+        cancelScheduledBeeps(); stopKeepAlive(); releaseWake();
+      }
       drawTimerSheet();
     } else if(a==="min"){ sheet.hidden=true; toast("Timer läuft weiter: "+fmtDur(remain)); }
-    else if(a==="done"){ stopTimer(false); }
+    else if(a==="done"){ stopTimer(); }
   });
 }
 function startRestTimer(seconds,label){
-  stopTimer(false);
+  stopTimer();
+  ensureAudio(); // AudioContext in der Nutzer-Geste entsperren
   timerState={ total:seconds, endsAt:Date.now()+seconds*1000, paused:false,
-    remain:seconds, label:"Pause · "+label, kind:"rest" };
-  requestWake(); drawTimerSheet();
-  timerInt=setInterval(()=>{
-    if(!timerState) return;
-    if(!timerState.paused && Date.now()>=timerState.endsAt){
-      const kind=timerState.kind; stopTimer(false); beep(5,true); toast("Pause vorbei 💪");
-      return;
-    }
-    if(!$("#timerSheet").hidden) drawTimerSheet();
-  },250);
+    remain:seconds, label:"Pause · "+label, kind:"rest", beepTimes:5, beepLong:true };
+  armTimer();
 }
-function stopTimer(release=true){
+function stopTimer(opts={}){
   clearInterval(timerInt); timerInt=null; timerState=null;
-  if(release) releaseWake(); else releaseWake();
+  cancelScheduledBeeps();
+  stopKeepAlive(opts.keepAliveDelay||0);
+  releaseWake();
   drawTimerSheet();
 }
 function viewTimer(){
@@ -622,29 +750,47 @@ function viewTimer(){
   $("#restPick").onclick=()=>pickRest(state.settings.defaultRestSeconds,sec=>{
     state.settings.defaultRestSeconds=sec; save(); viewTimer(); });
 }
+function intervalPhaseBeep(iv){
+  // Letzte Belastung ohne folgende Pause/Runde = Endsignal, sonst Phasenwechsel.
+  const isLast = iv.phase==="Belastung" && iv.round>=iv.rounds && !(iv.rest>0);
+  const endsAfterRest = iv.phase==="Pause" && iv.round>=iv.rounds;
+  return (isLast || endsAfterRest) ? {times:6,long:true} : {times:3,long:false};
+}
+function startIntervalPhase(iv, endsAt){
+  const secs=iv.phase==="Belastung"?iv.work:iv.rest;
+  const bp=intervalPhaseBeep(iv);
+  timerState={ total:secs, endsAt, paused:false,
+    remain:Math.max(0,Math.ceil((endsAt-Date.now())/1000)),
+    label:`${iv.name} · Runde ${iv.round}/${iv.rounds} · ${iv.phase}`,
+    kind:"interval", interval:iv, beepTimes:bp.times, beepLong:bp.long };
+  armTimer();
+}
+/* Nächste Phase ab dem geplanten Ende der vorigen; in Abwesenheit
+   verpasste Phasen werden übersprungen statt nachgeholt. */
+function advanceInterval(st){
+  const iv=st.interval;
+  let cursor=st.endsAt;
+  for(;;){
+    if(iv.phase==="Belastung" && iv.rest>0) iv.phase="Pause";
+    else if(iv.round<iv.rounds){ iv.round++; iv.phase="Belastung"; }
+    else {
+      stopTimer({keepAliveDelay: 3500});
+      toast("Intervall fertig 🎉");
+      return;
+    }
+    const secs=iv.phase==="Belastung"?iv.work:iv.rest;
+    if(secs<=0) continue;
+    const endsAt=cursor + secs*1000;
+    if(endsAt > Date.now()){ startIntervalPhase(iv, endsAt); return; }
+    cursor=endsAt; // Phase komplett verpasst: weiter zur nächsten
+  }
+}
 function startInterval(work,rest,rounds,name){
-  let round=1, phase="Belastung";
-  const runPhase=()=>{
-    const secs=phase==="Belastung"?work:rest;
-    if(secs<=0){ next(); return; }
-    stopTimer(false);
-    timerState={ total:secs, endsAt:Date.now()+secs*1000, paused:false, remain:secs,
-      label:`${name} · Runde ${round}/${rounds} · ${phase}`, kind:"interval" };
-    requestWake(); drawTimerSheet();
-    timerInt=setInterval(()=>{
-      if(!timerState) return;
-      if(!timerState.paused && Date.now()>=timerState.endsAt){
-        clearInterval(timerInt); next(); return;
-      }
-      if(!$("#timerSheet").hidden) drawTimerSheet();
-    },250);
-  };
-  const next=()=>{
-    if(phase==="Belastung" && rest>0){ phase="Pause"; beep(3); runPhase(); }
-    else if(round<rounds){ round++; phase="Belastung"; beep(3); runPhase(); }
-    else { stopTimer(); beep(6,true); toast("Intervall fertig 🎉"); }
-  };
-  runPhase();
+  stopTimer();
+  ensureAudio();
+  const iv={work, rest, rounds, name, round:1, phase:"Belastung"};
+  if(work<=0){ toast("Belastung muss größer als 0 sein"); return; }
+  startIntervalPhase(iv, Date.now()+work*1000);
 }
 
 /* ---------- Verlauf & Einstellungen ---------- */
@@ -705,10 +851,13 @@ function viewSettings(){
     </div>
     <div class="card">
       <p class="muted small">Muse Gainer – eigenständige Version. Bilder sind eigene Illustrationen.
-      Bei gesperrtem iPhone gibt es keinen Signalton; der Timer rechnet per Ziel-Uhrzeit weiter.</p>
+      Der Signalton wird im Voraus eingeplant und kommt auch nach kurzem App-Wechsel;
+      beim Zurückkommen meldet die App eine verpasste Pause sofort nach. Bei vollständig
+      gesperrtem iPhone kann eine Web-App trotzdem keinen Ton garantieren – der Bildschirm
+      bleibt während des Timers an, und die Restzeit stimmt beim Entsperren.</p>
     </div>`;
   $("#setAuto").onchange=e=>{ s.autoStartTimer=e.target.checked; save(); };
-  $("#setSound").onchange=e=>{ s.soundOn=e.target.checked; save(); if(s.soundOn) beep(2); };
+  $("#setSound").onchange=e=>{ s.soundOn=e.target.checked; save(); scheduleTimerBeep(); if(s.soundOn) beep(2); };
   $("#setRest").onclick=()=>pickRest(s.defaultRestSeconds,sec=>{
     s.defaultRestSeconds=sec; save(); viewSettings(); });
   $("#exportBtn").onclick=()=>{

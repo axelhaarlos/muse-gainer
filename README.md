@@ -44,5 +44,11 @@ Deshalb enthält diese Version nur eigene Illustrationen, keine fremden Bilder.
 - Übungsbibliothek mit 12 Muskelgruppen, Suche und Detailansichten;
   Plan-Übungen mit eigenen Illustrationen im dunklen Stil
 
-Hinweis: Bei selbst gesperrtem iPhone gibt es keinen Signalton – der Timer rechnet
-per Ziel-Uhrzeit weiter und zeigt beim Entsperren die richtige Restzeit.
+Hinweis zum Signalton: Die Piepse werden beim Timerstart im WebAudio-Zeitplan
+eingeplant und eine stumme Audio-Session hält die App beim kurzen App-Wechsel
+aktiv, damit der Ton auch dann kommt. Beim Zurückkommen meldet die App eine in
+der Abwesenheit abgelaufene Pause sofort nach (Ton, Vibration, Hinweis).
+Bei vollständig gesperrtem iPhone kann eine Web-App trotzdem keinen Ton
+garantieren – der Bildschirm bleibt während des Timers an (Wake Lock), der
+Timer rechnet per Ziel-Uhrzeit weiter und zeigt beim Entsperren die richtige
+Restzeit bzw. die Nachmeldung.
