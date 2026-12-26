@@ -36,7 +36,7 @@ Deshalb enthält diese Version nur eigene Illustrationen, keine fremden Bilder.
 - Trainingspläne Torso (Mo/Do) und Limbs (Di/Fr), editierbar, mit Oberbegriffen und Wochentagen
 - Geschätzte Trainingsdauer inkl. Rüstzeit
 - Verbundübungen (Supersätze) mit blauer Linie und Badge, Timer erst nach der zweiten Übung
-- Aktives Training mit „Letztes Mal“/„Vorher“ und Progressive-Overload-Hinweis „Nächstes Gewicht ↑“
+- Aktives Training mit „Letztes Mal“/„Vorher“ und Progressive-Overload-Hinweis „Nächstes Gewicht ↑“ nur zu Beginn einer Übung, wenn im vorherigen Training alle Sätze die Ziel-Wiederholungen erreicht haben (kein Hinweis zwischen den Sätzen desselben Trainings); nach dem letzten Satz ggf. „Nächstes Mal: nächstes Gewicht ↑“
 - Pausentimer mit Minuten-/Sekunden-Rad (Standard 2:30), lautem Signalton, Vibration
   und „Bildschirm bleibt an“ (Wake Lock)
 - Bediensperre mit grauem Schleier, Entsperren per 2 Sekunden Gedrückthalten

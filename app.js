@@ -298,19 +298,29 @@ function supersetBadges(exercises){
   }
   return badges;
 }
-function overloadFor(ex, setIdx){
-  // Hinweis, wenn Ziel-Wdh. mit Gewicht geschafft wurden (Satz davor oder letztes Training)
+function allSetsAtTarget(sets, target){
+  // Alle Sätze müssen das Ziel mit Gewicht erreicht haben – ein einzelner
+  // guter Satz reicht nicht, weil die Folgesätze erfahrungsgemäß abfallen.
+  return sets.length>0 && sets.every(s=>s.weight>0 && s.reps>=target);
+}
+function overloadFor(ex){
+  // „Nächstes Gewicht ↑“ nur zu Beginn der Übung und nur nach dem
+  // Referenzwert des vorherigen Trainings: Dort müssen ALLE Sätze die
+  // Ziel-Wiederholungen erreicht haben. Kein Hinweis zwischen den Sätzen
+  // desselben Trainings (Satz 2 schafft meist eine Wdh. weniger als Satz 1).
   const target = ex.targetReps || 10;
-  const cur = ex.sets[setIdx];
-  if (setIdx>0){
-    const prev = ex.sets[setIdx-1];
-    if (prev.done && prev.weight && prev.reps>=target && !(cur.weight>prev.weight)) return true;
-    return false;
-  }
+  if (ex.sets.length && ex.sets.every(s=>s.done)) return false; // dann gilt overloadNextTime
   const last = lastPerformance(ex.name);
-  if (!last) return false;
-  const best = last.sets.filter(s=>s.weight && s.reps>=target).sort((a,b)=>b.weight-a.weight)[0];
-  return !!best && !(cur.weight>best.weight);
+  if (!last || !allSetsAtTarget(last.sets, target)) return false;
+  const refWeight = Math.max(...last.sets.map(s=>s.weight));
+  const cur = ex.sets[0];
+  return !(cur && cur.weight>refWeight); // schon erhöht eingetragen → kein Hinweis
+}
+function overloadNextTime(ex){
+  // Nach dem letzten Satz: heute alle Sätze am Ziel → beim nächsten
+  // Training Gewicht erhöhen (nicht mehr heute).
+  const target = ex.targetReps || 10;
+  return ex.sets.length>0 && ex.sets.every(s=>s.done) && allSetsAtTarget(ex.sets, target);
 }
 function viewActive(){
   const w = state.active;
@@ -328,8 +338,8 @@ function viewActive(){
           ${last.sets.map(s=>`${s.weight?fmtKg(s.weight):""}×${s.reps}`).join(", ")}</div>`
           :`<div class="muted small">Noch keine Historie</div>`}
       </div></div>
+      ${overloadFor(ex)?`<div class="overload">Nächstes Gewicht ↑</div>`:""}
       ${ex.sets.map((s,si)=>`
-        ${overloadFor(ex,si)?`<div class="overload">Nächstes Gewicht ↑</div>`:""}
         <div class="setRow">
           <b>${si+1}</b>
           <input type="number" step="0.1" inputmode="decimal" placeholder="kg" value="${s.weight??""}"
@@ -340,6 +350,7 @@ function viewActive(){
           ${last && last.sets[si] ? `<div class="prev">Vorher:
             <button data-prev="${ei}:${si}">${last.sets[si].weight?fmtKg(last.sets[si].weight):""} × ${last.sets[si].reps} übernehmen</button></div>`:""}
         </div>`).join("")}
+      ${overloadNextTime(ex)?`<div class="overload">Nächstes Mal: nächstes Gewicht ↑</div>`:""}
       <div class="btnRow" style="justify-content:flex-start">
         <button data-addset="${ei}">+ Satz</button>
         <button data-delset="${ei}">− Satz</button>
