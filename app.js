@@ -515,28 +515,41 @@ function editPlan(plan){
       state.plans=state.plans.filter(p=>p.id!==plan.id); save(); tab="training"; render(); }};
 }
 /* ---------- Timer, Ton, Wake Lock ----------
-   Signalton-Strategie (iOS-Web-App), zweite Generation:
-   WebAudio-Oszillatoren und ein stummer Keep-Alive-Loop reichen auf iOS
-   nicht: Der AudioContext wird im Hintergrund unterbrochen und ein
-   praktisch stummes Audio zählt nicht als Medienwiedergabe.
-   Deshalb wird beim Timerstart eine echte Audiodatei erzeugt (WAV als
-   Blob): Stille mit kaum hörbarem 20-Hz-Ton für die gesamte Pausendauer,
-   am Ende die laute Pieps-Folge. Sie wird über ein <audio>-Element mit
-   voller Lautstärke abgespielt – Medienwiedergabe, die per Nutzeraktion
-   gestartet wurde, läuft auf iOS auch mit anderer App im Vordergrund
-   weiter. Pause/Weiter/+15/−15 steuern dieselbe Datei, damit Ton und
-   Timer synchron bleiben. Intervalltimer: eine Alarmdatei je Phase.
+   Signalton-Strategie (iOS-Web-App), dritte Generation:
+   WebAudio-Oszillatoren und praktisch unhörbares Audio reichen auf iOS
+   nicht: Der AudioContext wird im Hintergrund unterbrochen, und eine
+   „ambient“-Audio-Session wird beim App-Wechsel gestoppt. Deshalb wird
+   beim Timerstart (in der Nutzer-Geste) die Audio-Session ausdrücklich
+   auf „playback“ gesetzt und eine echte Audiodatei erzeugt (WAV als
+   Blob): dezentes, aber hörbares 55-Hz-Brummen für die gesamte
+   Pausendauer, am Ende die laute Pieps-Folge. Sie wird über ein im DOM
+   hängendes <audio>-Element mit voller Lautstärke abgespielt –
+   Medienwiedergabe, die per Nutzeraktion gestartet wurde, soll auf iOS
+   auch mit anderer App im Vordergrund weiterlaufen. Pause/Weiter/
+   +15/−15 steuern dieselbe Datei, damit Ton und Timer synchron bleiben.
+   Intervalltimer: eine Alarmdatei je Phase.
    Beim Zurückkommen (visibilitychange/pageshow/focus) wird geprüft, ob
    der Timer in der Abwesenheit abgelaufen ist – Nachmeldung mit Ton nur,
    wenn die Alarmdatei nicht schon gespielt hat (kein Doppelton).
    Grenze: Bei vollständig gesperrtem iPhone oder aktivem Stummschalter
    kann eine Web-App weiterhin keinen Ton garantieren; Wake Lock hält den
    Bildschirm während des Timers an. */
+const APP_VERSION = 6;
 let audioCtx=null, wakeLock=null, timerInt=null, timerState=null;
 let alarmAudio=null, alarmUrl=null, alarmSilenceSec=0, alarmState="none";
+let mediaSessionHandlersSet=false;
 /* alarmState: none | playing | beeping | ended | failed | deferred */
 
+/* iOS (Safari 16.4+): Audio-Session auf „playback“ stellen, sonst gilt
+   die Wiedergabe als „ambient“ und wird im Hintergrund gestoppt.
+   Muss in einer Nutzer-Geste aufgerufen werden (Timerstart). */
+function setPlaybackSession(){
+  try{
+    if(navigator.audioSession) navigator.audioSession.type = "playback";
+  }catch(e){}
+}
 function ensureAudio(){
+  setPlaybackSession();
   try{
     audioCtx = audioCtx || new (window.AudioContext||window.webkitAudioContext)();
     if(audioCtx.state==="suspended" || audioCtx.state==="interrupted") audioCtx.resume();
@@ -569,8 +582,10 @@ function beepSeqDuration(times, long){
   for(let i=0;i<times;i++) d += ((long && i===times-1) ? 0.7 : 0.28) + 0.14;
   return d;
 }
-/* WAV erzeugen: silenceSec Stille (20 Hz, Amplitude 2/127 – praktisch
-   unhörbar, aber echte Wiedergabe), danach laute Piepse 880/1175 Hz.
+/* WAV erzeugen: silenceSec dezentes 55-Hz-Brummen (Amplitude 12/127 –
+   auf dem iPhone-Lautsprecher kaum wahrnehmbar, aber hörbar genug, damit
+   iOS die Wiedergabe als echte Medienwiedergabe führt und nicht als
+   „ambient“ im Hintergrund stoppt), danach laute Piepse 880/1175 Hz.
    8 Bit mono; Sample-Rate 8 kHz, bei sehr langen Zeiten 4 kHz. */
 function makeAlarmWavBytes(silenceSec, times, long){
   silenceSec=Math.max(0, silenceSec);
@@ -586,7 +601,7 @@ function makeAlarmWavBytes(silenceSec, times, long){
   dv.setUint32(32,1,true); dv.setUint16(34,8,true);
   wstr(36,"data"); dv.setUint32(40,n,true);
   for(let i=0;i<nSil;i++)
-    bytes[44+i]=128 + Math.round(2*Math.sin(2*Math.PI*20*i/rate));
+    bytes[44+i]=128 + Math.round(12*Math.sin(2*Math.PI*55*i/rate));
   // Pieps-Folge: Sinus, hohe Amplitude, leichtes Ausklingen je Pieps.
   let pos=0;
   for(let b=0;b<times;b++){
@@ -606,7 +621,48 @@ function setMediaSession(title, playing){
   try{
     navigator.mediaSession.metadata=new MediaMetadata({title:title||"Muse Gainer Timer", artist:"Muse Gainer"});
     navigator.mediaSession.playbackState=playing?"playing":"paused";
+    if(!mediaSessionHandlersSet && navigator.mediaSession.setActionHandler){
+      mediaSessionHandlersSet=true;
+      // Handler registrieren, damit iOS die Session als aktive
+      // Medienwiedergabe führt. Play/Pause über die Systemsteuerung
+      // steuern den Timer mit (über den Pause-/Weiter-Button im Sheet),
+      // damit Ton und Timer synchron bleiben.
+      navigator.mediaSession.setActionHandler("play", ()=>{
+        setPlaybackSession();
+        if(timerState && timerState.paused){
+          const b=document.querySelector('[data-t="pause"]');
+          if(b) b.click();
+        } else if(alarmAudio && alarmAudio.paused){
+          const p=alarmAudio.play(); if(p && p.catch) p.catch(()=>{});
+          setMediaSession(timerState?timerState.label:null, true);
+        }
+      });
+      navigator.mediaSession.setActionHandler("pause", ()=>{
+        if(timerState && !timerState.paused){
+          const b=document.querySelector('[data-t="pause"]');
+          if(b) b.click();
+        } else if(alarmAudio && !alarmAudio.paused){
+          alarmAudio.pause();
+          setMediaSession(timerState?timerState.label:null, false);
+        }
+      });
+    }
   }catch(e){}
+}
+/* Das <audio>-Element hängt versteckt im DOM (nicht detached) – manche
+   iOS-Versionen behandeln detached Elemente anders. Einmalig erzeugt. */
+function getAlarmAudio(){
+  if(!alarmAudio){
+    alarmAudio=document.createElement("audio");
+    alarmAudio.id="alarmAudio";
+    alarmAudio.setAttribute("playsinline","");
+    alarmAudio.preload="auto";
+    alarmAudio.hidden=true;
+    if(document.body) document.body.appendChild(alarmAudio);
+  } else if(document.body && !alarmAudio.isConnected){
+    document.body.appendChild(alarmAudio);
+  }
+  return alarmAudio;
 }
 function clearAlarmAudio(revoke=true){
   if(alarmAudio){
@@ -625,23 +681,28 @@ function startAlarmAudio(){
   if(remain < -0.5){ alarmState="failed"; return; }
   clearAlarmAudio();
   try{
+    setPlaybackSession();
     const bytes=makeAlarmWavBytes(Math.max(0,remain), timerState.beepTimes||5, !!timerState.beepLong);
     alarmUrl=URL.createObjectURL(new Blob([bytes],{type:"audio/wav"}));
     alarmSilenceSec=Math.max(0,remain);
-    if(!alarmAudio){
-      alarmAudio=new Audio();
-      alarmAudio.setAttribute("playsinline","");
-      alarmAudio.preload="auto";
-    }
+    getAlarmAudio();
     alarmAudio.src=alarmUrl;
     alarmAudio.volume=1;
     alarmAudio.ontimeupdate=onAlarmTimeUpdate;
     alarmAudio.onended=onAlarmEnded;
     alarmState="playing";
     const p=alarmAudio.play();
-    if(p && p.catch) p.catch(()=>{ if(alarmState==="playing") alarmState="failed"; });
+    if(p && p.catch) p.catch(()=>{
+      if(alarmState==="playing"){
+        alarmState="failed";
+        toast("Signalton konnte nicht gestartet werden – Stummschalter/Lautstärke prüfen");
+      }
+    });
     setMediaSession(timerState.label, true);
-  }catch(e){ alarmState="failed"; }
+  }catch(e){
+    alarmState="failed";
+    toast("Signalton konnte nicht gestartet werden – Stummschalter/Lautstärke prüfen");
+  }
 }
 function onAlarmTimeUpdate(){
   if(!alarmAudio || !timerState) return;
@@ -918,6 +979,12 @@ function viewSettings(){
         Signalton</label>
       <label>Standard-Pausenzeit</label>
       <button id="setRest" style="width:100%">${fmtDur(s.defaultRestSeconds)} · per Rad ändern</button>
+      <div class="btnRow" style="justify-content:flex-start;margin-top:10px">
+        <button id="soundTest">Ton-Test (5 Sekunden)</button>
+      </div>
+      <p class="muted small">Version ${APP_VERSION} · Ton-Test startet die Alarmdatei mit
+      5 Sekunden leisem Brummen und dann den Piepsen. Zum Testen danach in eine
+      andere App wechseln (iPhone nicht sperren) – der Ton muss trotzdem kommen.</p>
     </div>
     <h3>Daten</h3>
     <div class="card">
@@ -930,16 +997,26 @@ function viewSettings(){
       </div>
     </div>
     <div class="card">
-      <p class="muted small">Muse Gainer – eigenständige Version. Bilder sind eigene Illustrationen.
-      Der Signalton wird im Voraus eingeplant und kommt auch nach kurzem App-Wechsel;
-      beim Zurückkommen meldet die App eine verpasste Pause sofort nach. Bei vollständig
-      gesperrtem iPhone kann eine Web-App trotzdem keinen Ton garantieren – der Bildschirm
+      <p class="muted small">Muse Gainer – eigenständige Version ${APP_VERSION}. Bilder sind eigene Illustrationen.
+      Während der Pause spielt die App ein dezentes Brummen als Medienwiedergabe,
+      am Ende kommen die lauten Piepse – so soll der Ton auch nach einem App-Wechsel
+      kommen, solange das iPhone nicht gesperrt ist. Beim Zurückkommen meldet die App
+      eine verpasste Pause sofort nach. Bei vollständig gesperrtem iPhone oder aktivem
+      Stummschalter kann eine Web-App trotzdem keinen Ton garantieren – der Bildschirm
       bleibt während des Timers an, und die Restzeit stimmt beim Entsperren.</p>
     </div>`;
   $("#setAuto").onchange=e=>{ s.autoStartTimer=e.target.checked; save(); };
   $("#setSound").onchange=e=>{ s.soundOn=e.target.checked; save(); syncAlarmAudio(); if(s.soundOn) beep(2); };
   $("#setRest").onclick=()=>pickRest(s.defaultRestSeconds,sec=>{
     s.defaultRestSeconds=sec; save(); viewSettings(); });
+  $("#soundTest").onclick=()=>{
+    if(!s.soundOn){ toast("Signalton ist ausgeschaltet"); return; }
+    if(timerState){ toast("Es läuft bereits ein Timer"); return; }
+    // Gleicher Weg wie ein echter Pausentimer (Alarmdatei, Playback-Session),
+    // damit der Test Vorder- und Hintergrund ehrlich abbildet.
+    startRestTimer(5,"Ton-Test");
+    toast("Ton-Test läuft: 5 Sekunden – jetzt App wechseln zum Testen");
+  };
   $("#exportBtn").onclick=()=>{
     const blob=new Blob([JSON.stringify(state,null,2)],{type:"application/json"});
     const a=document.createElement("a");

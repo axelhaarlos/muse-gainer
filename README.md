@@ -44,11 +44,17 @@ Deshalb enthält diese Version nur eigene Illustrationen, keine fremden Bilder.
 - Übungsbibliothek mit 12 Muskelgruppen, Suche und Detailansichten;
   Plan-Übungen mit eigenen Illustrationen im dunklen Stil
 
-Hinweis zum Signalton: Beim Timerstart erzeugt die App eine Audiodatei
-(Stille für die Pausendauer, am Ende die laute Pieps-Folge) und spielt sie
-als Medienwiedergabe ab – so kommt der Ton auch, wenn kurz eine andere App
-im Vordergrund ist und das iPhone nicht gesperrt ist. Beim Zurückkommen
-meldet die App eine in der Abwesenheit abgelaufene Pause nach (Vibration,
+Hinweis zum Signalton (Version 6): Beim Timerstart setzt die App die
+Audio-Session auf „playback“ und erzeugt eine Audiodatei (dezentes,
+hörbares 55-Hz-Brummen für die Pausendauer, am Ende die laute
+Pieps-Folge), die sie als Medienwiedergabe über ein Audio-Element im DOM
+abspielt – praktisch unhörbares Audio behandelt iOS als „ambient“ und
+stoppt es im Hintergrund, echte Wiedergabe läuft weiter. So soll der Ton
+auch kommen, wenn kurz eine andere App im Vordergrund ist und das iPhone
+nicht gesperrt ist. In den Einstellungen gibt es eine Versionsanzeige und
+einen Ton-Test (5 Sekunden), um Vorder- und Hintergrund zu prüfen; schlägt
+der Tonstart fehl, zeigt die App einen Hinweis. Beim Zurückkommen meldet
+die App eine in der Abwesenheit abgelaufene Pause nach (Vibration,
 Hinweis; Ton nur, wenn die Alarmdatei nicht schon gespielt hat).
 Bei vollständig gesperrtem iPhone oder aktivem Stummschalter kann eine
 Web-App trotzdem keinen Ton garantieren – der Bildschirm bleibt während
