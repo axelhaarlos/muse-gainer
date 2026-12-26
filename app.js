@@ -515,20 +515,26 @@ function editPlan(plan){
       state.plans=state.plans.filter(p=>p.id!==plan.id); save(); tab="training"; render(); }};
 }
 /* ---------- Timer, Ton, Wake Lock ----------
-   Signalton-Strategie (iOS-Web-App):
-   1. Die Piepse werden beim Timerstart im WebAudio-Zeitplan zum Zielzeitpunkt
-      eingeplant, statt erst beim Ablauf erzeugt zu werden – iOS hält setInterval
-      im Hintergrund an, eingeplante Oscillatoren laufen dagegen weiter.
-   2. Während ein Timer läuft, hält ein stummes Audio-Element im Loop die
-      Audio-Session aktiv, damit iOS die App beim App-Wechsel nicht sofort
-      einfriert. Kein hörbares Dauergeräusch.
-   3. Beim Zurückkommen (visibilitychange/pageshow/focus) wird sofort geprüft,
-      ob der Timer in der Abwesenheit abgelaufen ist – dann Signalton +
-      Vibration + Toast als Nachmeldung.
-   Grenze: Bei vollständig gesperrtem iPhone kann eine Web-App weiterhin
-   keinen Ton garantieren; Wake Lock hält den Bildschirm während des Timers an. */
+   Signalton-Strategie (iOS-Web-App), zweite Generation:
+   WebAudio-Oszillatoren und ein stummer Keep-Alive-Loop reichen auf iOS
+   nicht: Der AudioContext wird im Hintergrund unterbrochen und ein
+   praktisch stummes Audio zählt nicht als Medienwiedergabe.
+   Deshalb wird beim Timerstart eine echte Audiodatei erzeugt (WAV als
+   Blob): Stille mit kaum hörbarem 20-Hz-Ton für die gesamte Pausendauer,
+   am Ende die laute Pieps-Folge. Sie wird über ein <audio>-Element mit
+   voller Lautstärke abgespielt – Medienwiedergabe, die per Nutzeraktion
+   gestartet wurde, läuft auf iOS auch mit anderer App im Vordergrund
+   weiter. Pause/Weiter/+15/−15 steuern dieselbe Datei, damit Ton und
+   Timer synchron bleiben. Intervalltimer: eine Alarmdatei je Phase.
+   Beim Zurückkommen (visibilitychange/pageshow/focus) wird geprüft, ob
+   der Timer in der Abwesenheit abgelaufen ist – Nachmeldung mit Ton nur,
+   wenn die Alarmdatei nicht schon gespielt hat (kein Doppelton).
+   Grenze: Bei vollständig gesperrtem iPhone oder aktivem Stummschalter
+   kann eine Web-App weiterhin keinen Ton garantieren; Wake Lock hält den
+   Bildschirm während des Timers an. */
 let audioCtx=null, wakeLock=null, timerInt=null, timerState=null;
-let scheduledBeeps=[], keepAliveAudio=null, keepAliveStopH=null;
+let alarmAudio=null, alarmUrl=null, alarmSilenceSec=0, alarmState="none";
+/* alarmState: none | playing | beeping | ended | failed | deferred */
 
 function ensureAudio(){
   try{
@@ -537,122 +543,173 @@ function ensureAudio(){
   }catch(e){}
   return audioCtx;
 }
-/* Pieps-Folge ab ctx-Zeitpunkt startAt einplanen; gibt Knoten + Dauer zurück. */
-function planBeeps(times, long, startAt){
-  const nodes=[]; let t=startAt;
-  for(let i=0;i<times;i++){
-    const o=audioCtx.createOscillator(), g=audioCtx.createGain();
-    o.type="square"; o.frequency.value = i%2?1175:880;
-    const dur = (long && i===times-1) ? 0.7 : 0.28;
-    g.gain.setValueAtTime(0.45,t);
-    g.gain.exponentialRampToValueAtTime(0.001,t+dur);
-    o.connect(g).connect(audioCtx.destination);
-    o.start(t); o.stop(t+dur+0.02);
-    nodes.push({osc:o, gain:g, start:t, end:t+dur});
-    t += dur + 0.14;
-  }
-  return {nodes, duration: t-startAt};
-}
+/* Vordergrund-Pieps als Fallback (z. B. Ton-Test in den Einstellungen,
+   Nachmeldung, wenn die Alarmdatei nicht spielen konnte). */
 function beep(times=5, long=false){
   if(state.settings.soundOn && ensureAudio()){
-    try{ planBeeps(times, long, audioCtx.currentTime + 0.02); }catch(e){}
+    try{
+      let t=audioCtx.currentTime + 0.02;
+      for(let i=0;i<times;i++){
+        const o=audioCtx.createOscillator(), g=audioCtx.createGain();
+        o.type="square"; o.frequency.value = i%2?1175:880;
+        const dur = (long && i===times-1) ? 0.7 : 0.28;
+        g.gain.setValueAtTime(0.45,t);
+        g.gain.exponentialRampToValueAtTime(0.001,t+dur);
+        o.connect(g).connect(audioCtx.destination);
+        o.start(t); o.stop(t+dur+0.02);
+        t += dur + 0.14;
+      }
+    }catch(e){}
   }
   if(navigator.vibrate) navigator.vibrate([200,100,200,100,400]);
 }
-/* Nur noch nicht gestartete eingeplante Piepse abbrechen (laufende ausklingen lassen). */
-function cancelScheduledBeeps(){
-  if(!audioCtx){ scheduledBeeps=[]; return; }
-  const now=audioCtx.currentTime;
-  scheduledBeeps.forEach(n=>{
-    if(n.start > now + 0.05){
-      try{ n.gain.gain.cancelScheduledValues(now);
-           n.gain.gain.setValueAtTime(0.0001, now); }catch(e){}
-      try{ n.osc.stop(now + 0.02); }catch(e){}
-    }
-  });
-  scheduledBeeps=[];
+/* Dauer der Pieps-Folge in Sekunden (ohne Stille davor). */
+function beepSeqDuration(times, long){
+  let d=0;
+  for(let i=0;i<times;i++) d += ((long && i===times-1) ? 0.7 : 0.28) + 0.14;
+  return d;
 }
-/* Signalton zum Timerende im Voraus einplanen (bei jeder Änderung neu). */
-function scheduleTimerBeep(){
-  cancelScheduledBeeps();
-  if(!timerState || timerState.paused || !state.settings.soundOn) return;
-  if(!ensureAudio()) return;
-  const delay=(timerState.endsAt - Date.now())/1000;
-  if(delay < -1) return; // längst vorbei: Nachmeldung übernimmt expireTimer()
-  try{
-    const startAt=audioCtx.currentTime + Math.max(0.02, delay);
-    scheduledBeeps=planBeeps(timerState.beepTimes||5, !!timerState.beepLong, startAt).nodes;
-  }catch(e){}
-}
-/* Stummes Loop-Audio hält die iOS-Audio-Session während des Timers aktiv. */
-function silentWavUri(){
-  // 0,5 s Stille, 8 kHz, 8 Bit mono – als WAV-Data-URI erzeugt.
-  const rate=8000, n=rate/2, bytes=new Uint8Array(44+n);
+/* WAV erzeugen: silenceSec Stille (20 Hz, Amplitude 2/127 – praktisch
+   unhörbar, aber echte Wiedergabe), danach laute Piepse 880/1175 Hz.
+   8 Bit mono; Sample-Rate 8 kHz, bei sehr langen Zeiten 4 kHz. */
+function makeAlarmWavBytes(silenceSec, times, long){
+  silenceSec=Math.max(0, silenceSec);
+  const rate = silenceSec>900 ? 4000 : 8000;
+  const beepSec=beepSeqDuration(times,long);
+  const nSil=Math.round(silenceSec*rate), nBeep=Math.round(beepSec*rate);
+  const n=nSil+nBeep, bytes=new Uint8Array(44+n);
   const dv=new DataView(bytes.buffer);
   const wstr=(off,s)=>{ for(let i=0;i<s.length;i++) bytes[off+i]=s.charCodeAt(i); };
   wstr(0,"RIFF"); dv.setUint32(4,36+n,true); wstr(8,"WAVEfmt ");
   dv.setUint32(16,16,true); dv.setUint16(20,1,true); dv.setUint16(22,1,true);
   dv.setUint32(24,rate,true); dv.setUint32(28,rate,true);
-  dv.setUint16(32,1,true); dv.setUint16(34,8,true);
+  dv.setUint32(32,1,true); dv.setUint16(34,8,true);
   wstr(36,"data"); dv.setUint32(40,n,true);
-  bytes.fill(128,44); // 8-Bit-Stille = 128
-  let bin=""; bytes.forEach(b=> bin+=String.fromCharCode(b));
-  return "data:audio/wav;base64," + btoa(bin);
+  for(let i=0;i<nSil;i++)
+    bytes[44+i]=128 + Math.round(2*Math.sin(2*Math.PI*20*i/rate));
+  // Pieps-Folge: Sinus, hohe Amplitude, leichtes Ausklingen je Pieps.
+  let pos=0;
+  for(let b=0;b<times;b++){
+    const freq=b%2?1175:880, dur=(long && b===times-1)?0.7:0.28;
+    const cnt=Math.round(dur*rate);
+    for(let i=0;i<cnt && pos<nBeep;i++,pos++){
+      const env=1 - 0.55*(i/cnt);
+      bytes[44+nSil+pos]=128 + Math.round(112*env*Math.sin(2*Math.PI*freq*i/rate));
+    }
+    const gap=Math.round(0.14*rate);
+    for(let i=0;i<gap && pos<nBeep;i++,pos++) bytes[44+nSil+pos]=128;
+  }
+  return bytes;
 }
-function startKeepAlive(){
-  clearTimeout(keepAliveStopH); keepAliveStopH=null;
+function setMediaSession(title, playing){
+  if(!("mediaSession" in navigator)) return;
   try{
-    if(!keepAliveAudio){
-      keepAliveAudio=new Audio(silentWavUri());
-      keepAliveAudio.loop=true;
-      keepAliveAudio.setAttribute("playsinline","");
-      keepAliveAudio.volume=0.01; // praktisch stumm, Session bleibt aktiv
-    }
-    const p=keepAliveAudio.play(); if(p && p.catch) p.catch(()=>{});
-    if("mediaSession" in navigator){
-      try{
-        navigator.mediaSession.metadata=new MediaMetadata({title:"Muse Gainer Timer"});
-        navigator.mediaSession.playbackState="playing";
-      }catch(e){}
-    }
+    navigator.mediaSession.metadata=new MediaMetadata({title:title||"Muse Gainer Timer", artist:"Muse Gainer"});
+    navigator.mediaSession.playbackState=playing?"playing":"paused";
   }catch(e){}
 }
-function stopKeepAlive(delayMs=0){
-  clearTimeout(keepAliveStopH);
-  const stop=()=>{
-    keepAliveStopH=null;
-    try{ keepAliveAudio && keepAliveAudio.pause(); }catch(e){}
-    if("mediaSession" in navigator){ try{ navigator.mediaSession.playbackState="none"; }catch(e){} }
-  };
-  if(delayMs>0) keepAliveStopH=setTimeout(stop, delayMs); else stop();
+function clearAlarmAudio(revoke=true){
+  if(alarmAudio){
+    alarmAudio.onended=null; alarmAudio.ontimeupdate=null;
+    try{ alarmAudio.pause(); alarmAudio.removeAttribute("src"); alarmAudio.load(); }catch(e){}
+  }
+  if(revoke && alarmUrl){ try{ URL.revokeObjectURL(alarmUrl); }catch(e){} }
+  alarmUrl=null; alarmState="none"; alarmSilenceSec=0;
+}
+/* Alarmdatei für die Restzeit des laufenden Timers erzeugen und abspielen.
+   Wird beim Start, bei Weiter, bei Ton-an und bei Korrekturen aufgerufen,
+   die sich nicht per Seek abbilden lassen. */
+function startAlarmAudio(){
+  if(!timerState || timerState.paused || !state.settings.soundOn){ clearAlarmAudio(); return; }
+  const remain=(timerState.endsAt - Date.now())/1000;
+  if(remain < -0.5){ alarmState="failed"; return; }
+  clearAlarmAudio();
+  try{
+    const bytes=makeAlarmWavBytes(Math.max(0,remain), timerState.beepTimes||5, !!timerState.beepLong);
+    alarmUrl=URL.createObjectURL(new Blob([bytes],{type:"audio/wav"}));
+    alarmSilenceSec=Math.max(0,remain);
+    if(!alarmAudio){
+      alarmAudio=new Audio();
+      alarmAudio.setAttribute("playsinline","");
+      alarmAudio.preload="auto";
+    }
+    alarmAudio.src=alarmUrl;
+    alarmAudio.volume=1;
+    alarmAudio.ontimeupdate=onAlarmTimeUpdate;
+    alarmAudio.onended=onAlarmEnded;
+    alarmState="playing";
+    const p=alarmAudio.play();
+    if(p && p.catch) p.catch(()=>{ if(alarmState==="playing") alarmState="failed"; });
+    setMediaSession(timerState.label, true);
+  }catch(e){ alarmState="failed"; }
+}
+function onAlarmTimeUpdate(){
+  if(!alarmAudio || !timerState) return;
+  if(alarmState==="playing" && alarmAudio.currentTime >= alarmSilenceSec-0.05){
+    alarmState="beeping";
+    // Piepse laufen: Timer gilt als abgelaufen, Audio aber zu Ende spielen lassen.
+    if(!timerState.paused && Date.now()>=timerState.endsAt-300) expireTimer(false);
+  }
+}
+function onAlarmEnded(){
+  const wasDeferred = alarmState==="deferred";
+  alarmState="ended";
+  if(timerState && !timerState.paused && Date.now()>=timerState.endsAt-300){
+    expireTimer(false);
+  }
+  // Nächste Intervallphase wartete auf das Ende dieser Datei:
+  if(timerState && !timerState.paused && Date.now()<timerState.endsAt){
+    startAlarmAudio();
+  } else if(!timerState){
+    clearAlarmAudio();
+    setMediaSession(null,false);
+  }
+  void wasDeferred;
+}
+/* Ton-Einstellung / Korrekturen mit der Alarmdatei synchronisieren. */
+function syncAlarmAudio(){
+  if(!timerState || timerState.paused || !state.settings.soundOn){ clearAlarmAudio(); return; }
+  startAlarmAudio();
 }
 async function requestWake(){
   try{ if("wakeLock" in navigator) wakeLock = await navigator.wakeLock.request("screen"); }catch(e){}
 }
 function releaseWake(){ try{ wakeLock && wakeLock.release(); }catch(e){} wakeLock=null; }
-/* Timer abgelaufen (normal per Tick oder als Nachmeldung nach Rückkehr). */
+/* Timer abgelaufen (Tick, Alarmdatei oder Nachmeldung nach Rückkehr).
+   Kein Doppelton: Hat die Alarmdatei die Piepse schon gespielt oder spielt
+   sie gerade, kommt kein zusätzlicher Vordergrund-Pieps. */
 function expireTimer(catchUp=false){
   if(!timerState || timerState.paused) return;
   const st=timerState;
-  if(catchUp){
-    // Geplanter Ton war im Hintergrund evtl. nicht hörbar: jetzt nachholen.
-    cancelScheduledBeeps();
+  const alarmPlayed = alarmState==="beeping" || alarmState==="ended";
+  if(catchUp && !alarmPlayed && state.settings.soundOn){
     ensureAudio();
     beep(st.beepTimes||5, !!st.beepLong);
   } else if(navigator.vibrate){
-    navigator.vibrate([200,100,200,100,400]); // Ton läuft bereits eingeplant
+    navigator.vibrate([200,100,200,100,400]);
   }
   if(st.kind==="interval" && st.interval){ advanceInterval(st); return; }
-  stopTimer({keepAliveDelay: 3000}); // Session noch bis zum Tonende halten
+  stopTimer({keepAlarm: alarmState==="beeping" || (alarmState==="playing" && alarmAudio && !alarmAudio.paused)});
   toast("Pause vorbei 💪");
 }
 function checkTimerOnReturn(){
   if(document.visibilityState && document.visibilityState!=="visible") return;
   if(!timerState || timerState.paused) return;
   requestWake();
-  ensureAudio(); startKeepAlive();
-  if(Date.now() >= timerState.endsAt) expireTimer(true);
-  else { scheduleTimerBeep(); if(!$("#timerSheet").hidden) drawTimerSheet(); }
+  if(Date.now() >= timerState.endsAt){ expireTimer(true); return; }
+  // Läuft noch: Alarmdatei ggf. wieder anwerfen / auf Zielzeit synchronisieren.
+  if(state.settings.soundOn){
+    const expected=alarmSilenceSec - (timerState.endsAt-Date.now())/1000;
+    if(!alarmAudio || alarmState==="none" || alarmState==="failed" || alarmState==="ended"){
+      startAlarmAudio();
+    } else if(alarmAudio.paused){
+      const p=alarmAudio.play(); if(p && p.catch) p.catch(()=>{ alarmState="failed"; });
+      if(Math.abs(alarmAudio.currentTime-expected)>1.5){
+        try{ alarmAudio.currentTime=Math.max(0,expected); }catch(e){}
+      }
+    }
+  }
+  if(!$("#timerSheet").hidden) drawTimerSheet();
 }
 document.addEventListener("visibilitychange", checkTimerOnReturn);
 window.addEventListener("pageshow", checkTimerOnReturn);
@@ -662,10 +719,17 @@ function timerTick(){
   if(!timerState.paused && Date.now()>=timerState.endsAt){ expireTimer(false); return; }
   if(!$("#timerSheet").hidden) drawTimerSheet();
 }
-function armTimer(){
+function armTimer(deferAlarm=false){
   clearInterval(timerInt);
   timerInt=setInterval(timerTick, 250);
-  requestWake(); startKeepAlive(); scheduleTimerBeep(); drawTimerSheet();
+  requestWake();
+  if(deferAlarm && alarmAudio && !alarmAudio.paused && (alarmState==="beeping" || alarmState==="playing")){
+    // Vorige Phase piepst noch: neue Alarmdatei startet in onAlarmEnded().
+    alarmState="deferred";
+  } else {
+    startAlarmAudio();
+  }
+  drawTimerSheet();
 }
 function drawTimerSheet(){
   const sheet=$("#timerSheet");
@@ -689,19 +753,35 @@ function drawTimerSheet(){
     const a=b.dataset.t;
     if(a==="-15"||a==="+15"){
       const d=+a;
-      if(timerState.paused) timerState.remain=Math.max(0,timerState.remain+d);
-      else timerState.endsAt+=d*1000;
+      if(timerState.paused){
+        timerState.remain=Math.max(0,timerState.remain+d);
+      } else {
+        timerState.endsAt+=d*1000;
+        // Alarmdatei per Seek synchron halten; geht das nicht, neu erzeugen.
+        if(alarmAudio && (alarmState==="playing") && state.settings.soundOn){
+          const target=alarmAudio.currentTime - d;
+          if(target>=0 && target<alarmSilenceSec){
+            try{ alarmAudio.currentTime=target; }catch(e){ startAlarmAudio(); }
+          } else if(target>=alarmSilenceSec){
+            expireTimer(false); return;
+          } else {
+            startAlarmAudio(); // +15 über den Dateianfang hinaus: längere Stille
+          }
+        }
+      }
       timerState.total=Math.max(1,timerState.total+d);
-      scheduleTimerBeep(); drawTimerSheet();
+      drawTimerSheet();
       if(!timerState.paused && Date.now()>=timerState.endsAt) expireTimer(false);
     } else if(a==="pause"){
       if(timerState.paused){
         timerState.endsAt=Date.now()+timerState.remain*1000; timerState.paused=false;
-        requestWake(); startKeepAlive(); scheduleTimerBeep();
+        requestWake(); startAlarmAudio();
       } else {
         timerState.remain=Math.max(0,Math.ceil((timerState.endsAt-Date.now())/1000));
         timerState.paused=true;
-        cancelScheduledBeeps(); stopKeepAlive(); releaseWake();
+        if(alarmAudio){ try{ alarmAudio.pause(); }catch(e){} }
+        setMediaSession(timerState.label,false);
+        releaseWake();
       }
       drawTimerSheet();
     } else if(a==="min"){ sheet.hidden=true; toast("Timer läuft weiter: "+fmtDur(remain)); }
@@ -710,15 +790,14 @@ function drawTimerSheet(){
 }
 function startRestTimer(seconds,label){
   stopTimer();
-  ensureAudio(); // AudioContext in der Nutzer-Geste entsperren
+  ensureAudio(); // Audio in der Nutzer-Geste entsperren
   timerState={ total:seconds, endsAt:Date.now()+seconds*1000, paused:false,
     remain:seconds, label:"Pause · "+label, kind:"rest", beepTimes:5, beepLong:true };
   armTimer();
 }
 function stopTimer(opts={}){
   clearInterval(timerInt); timerInt=null; timerState=null;
-  cancelScheduledBeeps();
-  stopKeepAlive(opts.keepAliveDelay||0);
+  if(!opts.keepAlarm){ clearAlarmAudio(); setMediaSession(null,false); }
   releaseWake();
   drawTimerSheet();
 }
@@ -758,11 +837,13 @@ function intervalPhaseBeep(iv){
 function startIntervalPhase(iv, endsAt){
   const secs=iv.phase==="Belastung"?iv.work:iv.rest;
   const bp=intervalPhaseBeep(iv);
+  const prevBeeping = alarmAudio && !alarmAudio.paused &&
+    (alarmState==="beeping" || (alarmState==="playing" && alarmAudio.currentTime>=alarmSilenceSec-0.35));
   timerState={ total:secs, endsAt, paused:false,
     remain:Math.max(0,Math.ceil((endsAt-Date.now())/1000)),
     label:`${iv.name} · Runde ${iv.round}/${iv.rounds} · ${iv.phase}`,
     kind:"interval", interval:iv, beepTimes:bp.times, beepLong:bp.long };
-  armTimer();
+  armTimer(prevBeeping);
 }
 /* Nächste Phase ab dem geplanten Ende der vorigen; in Abwesenheit
    verpasste Phasen werden übersprungen statt nachgeholt. */
@@ -773,7 +854,7 @@ function advanceInterval(st){
     if(iv.phase==="Belastung" && iv.rest>0) iv.phase="Pause";
     else if(iv.round<iv.rounds){ iv.round++; iv.phase="Belastung"; }
     else {
-      stopTimer({keepAliveDelay: 3500});
+      stopTimer({keepAlarm: alarmState==="beeping" || (alarmState==="playing" && alarmAudio && !alarmAudio.paused)});
       toast("Intervall fertig 🎉");
       return;
     }
@@ -856,7 +937,7 @@ function viewSettings(){
       bleibt während des Timers an, und die Restzeit stimmt beim Entsperren.</p>
     </div>`;
   $("#setAuto").onchange=e=>{ s.autoStartTimer=e.target.checked; save(); };
-  $("#setSound").onchange=e=>{ s.soundOn=e.target.checked; save(); scheduleTimerBeep(); if(s.soundOn) beep(2); };
+  $("#setSound").onchange=e=>{ s.soundOn=e.target.checked; save(); syncAlarmAudio(); if(s.soundOn) beep(2); };
   $("#setRest").onclick=()=>pickRest(s.defaultRestSeconds,sec=>{
     s.defaultRestSeconds=sec; save(); viewSettings(); });
   $("#exportBtn").onclick=()=>{

@@ -44,11 +44,13 @@ Deshalb enthält diese Version nur eigene Illustrationen, keine fremden Bilder.
 - Übungsbibliothek mit 12 Muskelgruppen, Suche und Detailansichten;
   Plan-Übungen mit eigenen Illustrationen im dunklen Stil
 
-Hinweis zum Signalton: Die Piepse werden beim Timerstart im WebAudio-Zeitplan
-eingeplant und eine stumme Audio-Session hält die App beim kurzen App-Wechsel
-aktiv, damit der Ton auch dann kommt. Beim Zurückkommen meldet die App eine in
-der Abwesenheit abgelaufene Pause sofort nach (Ton, Vibration, Hinweis).
-Bei vollständig gesperrtem iPhone kann eine Web-App trotzdem keinen Ton
-garantieren – der Bildschirm bleibt während des Timers an (Wake Lock), der
-Timer rechnet per Ziel-Uhrzeit weiter und zeigt beim Entsperren die richtige
-Restzeit bzw. die Nachmeldung.
+Hinweis zum Signalton: Beim Timerstart erzeugt die App eine Audiodatei
+(Stille für die Pausendauer, am Ende die laute Pieps-Folge) und spielt sie
+als Medienwiedergabe ab – so kommt der Ton auch, wenn kurz eine andere App
+im Vordergrund ist und das iPhone nicht gesperrt ist. Beim Zurückkommen
+meldet die App eine in der Abwesenheit abgelaufene Pause nach (Vibration,
+Hinweis; Ton nur, wenn die Alarmdatei nicht schon gespielt hat).
+Bei vollständig gesperrtem iPhone oder aktivem Stummschalter kann eine
+Web-App trotzdem keinen Ton garantieren – der Bildschirm bleibt während
+des Timers an (Wake Lock), der Timer rechnet per Ziel-Uhrzeit weiter und
+zeigt beim Entsperren die richtige Restzeit bzw. die Nachmeldung.
