@@ -528,31 +528,19 @@ function editPlan(plan){
    auch mit anderer App im Vordergrund weiterlaufen. Pause/Weiter/
    +15/−15 steuern dieselbe Datei, damit Ton und Timer synchron bleiben.
    Intervalltimer: eine Alarmdatei je Phase.
-   Beim Zurückkommen (visibilitychange/pageshow/focus) wird geprüft, ob
-   der Timer in der Abwesenheit abgelaufen ist – Nachmeldung mit Ton nur,
-   wenn die Alarmdatei nicht schon gespielt hat (kein Doppelton).
+   Beim Ablauf piepst die App immer per WebAudio (Doppelton akzeptabel,
+   Stille nicht); die Alarmdatei ist nur Zusatz für den Hintergrund.
+   Beim Zurückkommen wird ein in Abwesenheit abgelaufener Timer nachgemeldet.
    Grenze: Bei vollständig gesperrtem iPhone oder aktivem Stummschalter
    kann eine Web-App weiterhin keinen Ton garantieren; Wake Lock hält den
    Bildschirm während des Timers an. */
-const APP_VERSION = 7;
+const APP_VERSION = 8;
 let audioCtx=null, wakeLock=null, timerInt=null, timerState=null;
 let alarmAudio=null, alarmUrl=null, alarmSilenceSec=0, alarmState="none";
 let alarmWatchdog=null, alarmFailToastShown=false;
 let mediaSessionHandlersSet=false;
 /* alarmState: none | playing | beeping | ended | failed | deferred */
 
-/* iOS (Safari 16.4+): Audio-Session auf „playback“ stellen, sonst gilt
-   die Wiedergabe als „ambient“ und wird im Hintergrund gestoppt.
-   WICHTIG (Regression v6): NICHT vor dem Abspielen und nicht in
-   ensureAudio() setzen – das Umstellen der Session vor play() kann auf
-   iOS die laufende/gerade startende Wiedergabe und den WebAudio-Pieps
-   unterbrechen (Ton kam dann nicht einmal im Vordergrund). Deshalb erst
-   nach erfolgreichem play() der Alarmdatei setzen (siehe startAlarmAudio). */
-function setPlaybackSession(){
-  try{
-    if(navigator.audioSession) navigator.audioSession.type = "playback";
-  }catch(e){}
-}
 function ensureAudio(){
   try{
     audioCtx = audioCtx || new (window.AudioContext||window.webkitAudioContext)();
@@ -565,22 +553,29 @@ function ensureAudio(){
 /* Vordergrund-Pieps als Fallback (z. B. Ton-Test in den Einstellungen,
    Nachmeldung, wenn die Alarmdatei nicht spielen konnte). */
 function beep(times=5, long=false){
-  if(state.settings.soundOn && ensureAudio()){
+  if(navigator.vibrate) navigator.vibrate([200,100,200,100,400]);
+  if(!state.settings.soundOn) return;
+  const ctx=ensureAudio();
+  if(!ctx) return;
+  const play=()=>{
     try{
-      let t=audioCtx.currentTime + 0.02;
+      let t=ctx.currentTime + 0.02;
       for(let i=0;i<times;i++){
-        const o=audioCtx.createOscillator(), g=audioCtx.createGain();
+        const o=ctx.createOscillator(), g=ctx.createGain();
         o.type="square"; o.frequency.value = i%2?1175:880;
         const dur = (long && i===times-1) ? 0.7 : 0.28;
-        g.gain.setValueAtTime(0.45,t);
+        g.gain.setValueAtTime(0.9,t);
         g.gain.exponentialRampToValueAtTime(0.001,t+dur);
-        o.connect(g).connect(audioCtx.destination);
+        o.connect(g); g.connect(ctx.destination);
         o.start(t); o.stop(t+dur+0.02);
         t += dur + 0.14;
       }
     }catch(e){}
-  }
-  if(navigator.vibrate) navigator.vibrate([200,100,200,100,400]);
+  };
+  // Context kann suspended/interrupted sein (z. B. nach Alarm-Wiedergabe):
+  // erst resume abwarten, dann planen – sonst bleibt es stumm.
+  if(ctx.state==="running") play();
+  else { const r=ctx.resume(); if(r && r.then) r.then(play).catch(play); else play(); }
 }
 /* Dauer der Pieps-Folge in Sekunden (ohne Stille davor). */
 function beepSeqDuration(times, long){
@@ -680,7 +675,7 @@ function clearAlarmAudio(revoke=true){
 }
 /* Alarm als fehlgeschlagen markieren; Toast höchstens einmal pro Timer,
    damit Ablauf-Fallback und Nachmeldung greifen statt Stille. */
-function failAlarm(showToast=true){
+function failAlarm(showToast=false){
   if(alarmState==="failed") return;
   alarmState="failed";
   clearTimeout(alarmWatchdog); alarmWatchdog=null;
@@ -688,14 +683,6 @@ function failAlarm(showToast=true){
     alarmFailToastShown=true;
     toast("Signalton konnte nicht gestartet werden – Stummschalter/Lautstärke prüfen");
   }
-}
-/* Piepst die Alarmdatei nachweislich gerade? Nur dann darf der
-   Vordergrund-Fallback ausbleiben (kein Doppelton). Im Zweifel: Ton. */
-function alarmBeepsAudible(){
-  if(!alarmAudio || alarmAudio.paused || alarmAudio.ended) return false;
-  if(alarmState!=="beeping" && alarmState!=="playing") return false;
-  const t=alarmAudio.currentTime;
-  return t >= alarmSilenceSec-0.35;
 }
 /* Alarmdatei für die Restzeit des laufenden Timers erzeugen und abspielen.
    Wird beim Start, bei Weiter, bei Ton-an und bei Korrekturen aufgerufen,
@@ -717,11 +704,7 @@ function startAlarmAudio(){
     alarmState="playing";
     const myUrl=alarmUrl;
     const p=alarmAudio.play();
-    if(p && p.then) p.then(()=>{
-      // Erst jetzt, wo die Wiedergabe läuft, auf Playback-Session stellen.
-      if(alarmUrl===myUrl && alarmState==="playing") setPlaybackSession();
-    }).catch(()=>{ if(alarmUrl===myUrl && alarmState==="playing") failAlarm(); });
-    else if(p && p.catch) p.catch(()=>{ if(alarmUrl===myUrl && alarmState==="playing") failAlarm(); });
+    if(p && p.catch) p.catch(()=>{ if(alarmUrl===myUrl && alarmState==="playing") failAlarm(); });
     // Watchdog: Spielt die Datei nach 1 s immer noch nicht (pausiert oder
     // currentTime hängt bei 0), als failed markieren – dann piepst der
     // Ablauf im Vordergrund per WebAudio und die Nachmeldung greift.
@@ -768,25 +751,15 @@ async function requestWake(){
   try{ if("wakeLock" in navigator) wakeLock = await navigator.wakeLock.request("screen"); }catch(e){}
 }
 function releaseWake(){ try{ wakeLock && wakeLock.release(); }catch(e){} wakeLock=null; }
-/* Timer abgelaufen (Tick, Alarmdatei oder Nachmeldung nach Rückkehr).
-   Kein Doppelton: Hat die Alarmdatei die Piepse schon gespielt oder spielt
-   sie gerade, kommt kein zusätzlicher Vordergrund-Pieps. */
+/* Timer abgelaufen: IMMER per WebAudio piepsen, ohne Ausnahme und ohne
+   Prüfung der Alarmdatei. Doppelton ist akzeptabel, Stille nicht.
+   Alarmdatei stoppen, damit sie nicht nachpiepst. */
 function expireTimer(catchUp=false){
   if(!timerState || timerState.paused) return;
   const st=timerState;
-  // Ton statt Stille: Immer per WebAudio piepsen (Vordergrund wie
-  // Nachmeldung), außer die Alarmdatei piepst nachweislich gerade oder
-  // ist bereits bis ans Pieps-Ende durchgelaufen (kein Doppelton).
-  const alarmDone = alarmState==="ended" && alarmAudio &&
-    alarmAudio.currentTime >= alarmSilenceSec-0.05;
-  const audible = alarmBeepsAudible();
-  if(state.settings.soundOn && !audible && !alarmDone){
-    beep(st.beepTimes||5, !!st.beepLong);
-  } else if(navigator.vibrate){
-    navigator.vibrate([200,100,200,100,400]);
-  }
+  beep(st.beepTimes||5, !!st.beepLong);
   if(st.kind==="interval" && st.interval){ advanceInterval(st); return; }
-  stopTimer({keepAlarm: audible});
+  stopTimer();
   toast("Pause vorbei 💪");
 }
 function checkTimerOnReturn(){
@@ -952,7 +925,7 @@ function advanceInterval(st){
     if(iv.phase==="Belastung" && iv.rest>0) iv.phase="Pause";
     else if(iv.round<iv.rounds){ iv.round++; iv.phase="Belastung"; }
     else {
-      stopTimer({keepAlarm: alarmBeepsAudible()});
+      stopTimer();
       toast("Intervall fertig 🎉");
       return;
     }
@@ -1019,10 +992,12 @@ function viewSettings(){
       <button id="setRest" style="width:100%">${fmtDur(s.defaultRestSeconds)} · per Rad ändern</button>
       <div class="btnRow" style="justify-content:flex-start;margin-top:10px">
         <button id="soundTest">Ton-Test (5 Sekunden)</button>
+        <button id="soundNow">Ton sofort testen</button>
       </div>
-      <p class="muted small">Version ${APP_VERSION} · Ton-Test startet die Alarmdatei mit
-      5 Sekunden leisem Brummen und dann den Piepsen. Zum Testen danach in eine
-      andere App wechseln (iPhone nicht sperren) – der Ton muss trotzdem kommen.</p>
+      <p class="muted small">Version ${APP_VERSION} · „Ton sofort testen“ piepst direkt
+      ohne Timer. „Ton-Test (5 Sekunden)“ startet die Alarmdatei mit 5 Sekunden
+      leisem Brummen und dann den Piepsen – zum Testen danach in eine andere
+      App wechseln (iPhone nicht sperren).</p>
     </div>
     <h3>Daten</h3>
     <div class="card">
@@ -1047,10 +1022,16 @@ function viewSettings(){
   $("#setSound").onchange=e=>{ s.soundOn=e.target.checked; save(); syncAlarmAudio(); if(s.soundOn) beep(2); };
   $("#setRest").onclick=()=>pickRest(s.defaultRestSeconds,sec=>{
     s.defaultRestSeconds=sec; save(); viewSettings(); });
+  $("#soundNow").onclick=()=>{
+    if(!s.soundOn){ toast("Signalton ist ausgeschaltet"); return; }
+    const ctx=ensureAudio();
+    beep(3,false);
+    setTimeout(()=>toast("Ton-Test: AudioContext "+(ctx?ctx.state:"nicht verfügbar")),350);
+  };
   $("#soundTest").onclick=()=>{
     if(!s.soundOn){ toast("Signalton ist ausgeschaltet"); return; }
     if(timerState){ toast("Es läuft bereits ein Timer"); return; }
-    // Gleicher Weg wie ein echter Pausentimer (Alarmdatei, Playback-Session),
+    // Gleicher Weg wie ein echter Pausentimer (Alarmdatei),
     // damit der Test Vorder- und Hintergrund ehrlich abbildet.
     startRestTimer(5,"Ton-Test");
     toast("Ton-Test läuft: 5 Sekunden – jetzt App wechseln zum Testen");

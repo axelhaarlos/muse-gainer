@@ -44,22 +44,13 @@ Deshalb enthält diese Version nur eigene Illustrationen, keine fremden Bilder.
 - Übungsbibliothek mit 12 Muskelgruppen, Suche und Detailansichten;
   Plan-Übungen mit eigenen Illustrationen im dunklen Stil
 
-Hinweis zum Signalton (Version 7): Die App erzeugt eine Audiodatei (dezentes,
-hörbares 55-Hz-Brummen für die Pausendauer, am Ende die laute
-Pieps-Folge), die sie als Medienwiedergabe über ein Audio-Element im DOM
-abspielt – praktisch unhörbares Audio behandelt iOS als „ambient“ und
-stoppt es im Hintergrund, echte Wiedergabe läuft weiter. So soll der Ton
-auch kommen, wenn kurz eine andere App im Vordergrund ist und das iPhone
-nicht gesperrt ist. In den Einstellungen gibt es eine Versionsanzeige und
-einen Ton-Test (5 Sekunden), um Vorder- und Hintergrund zu prüfen; schlägt
-der Tonstart fehl, zeigt die App einen Hinweis. Erst nach erfolgreichem
-Start der Wiedergabe stellt sie die Audio-Session auf „playback“ (das
-Umstellen davor konnte den Ton auch im Vordergrund unterbrechen). Beim
-Ablauf piepst die App im Vordergrund immer zusätzlich per WebAudio, außer
-die Alarmdatei piepst nachweislich gerade – so bleibt es nie stumm, und
-es gibt keinen Doppelton. Beim Zurückkommen meldet die App eine in der
-Abwesenheit abgelaufene Pause nach.
-Bei vollständig gesperrtem iPhone oder aktivem Stummschalter kann eine
-Web-App trotzdem keinen Ton garantieren – der Bildschirm bleibt während
-des Timers an (Wake Lock), der Timer rechnet per Ziel-Uhrzeit weiter und
-zeigt beim Entsperren die richtige Restzeit bzw. die Nachmeldung.
+Hinweis zum Signalton (Version 8): Beim Ablauf piepst die App immer per
+WebAudio (5 Piepse), unabhängig von der Alarmdatei – Doppelton ist
+akzeptabel, Stille nicht. Zusätzlich erzeugt sie eine Audiodatei
+(dezentes 55-Hz-Brummen für die Pausendauer, am Ende die laute
+Pieps-Folge) und spielt sie als Medienwiedergabe, damit der Ton auch
+nach einem App-Wechsel kommen kann, solange das iPhone nicht gesperrt
+ist. In den Einstellungen gibt es „Ton sofort testen“ (piepst direkt
+ohne Timer und zeigt den AudioContext-Status) und einen Ton-Test mit
+5 Sekunden für Vorder- und Hintergrund. Beim Zurückkommen meldet die
+App eine in der Abwesenheit abgelaufene Pause nach.
